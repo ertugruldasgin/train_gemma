@@ -1,0 +1,464 @@
+from huggingface_hub import login
+login(token="xxx")
+
+import os
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True,max_split_size_mb:128"
+
+os.system("pip install twilio")
+os.system("pip install bitsandbytes")
+
+import sys
+sys.path.append("./llama_architecture")
+
+import torch
+import json
+from torch.utils.data import Dataset, DataLoader
+from datasets import load_dataset
+import numpy as np
+from tqdm import tqdm
+from safetensors import torch as sftorch
+from huggingface_hub import hf_hub_download, upload_file
+from transformers import AutoTokenizer
+from bitsandbytes.optim import AdamW8bit
+from twilio.rest import Client
+
+import torch
+
+class LlamaConfig():
+  def __init__(
+          self,
+          vocab_size: int = 32_768,
+          context_length: int = 512,
+          emb_dim: int = 256,
+          n_heads: int = 256,
+          n_layers: int = 20,
+          hidden_dim: int = 2048,
+          n_kv_groups: int = 64,
+          head_dim: int | None = None,
+          dtype: torch.dtype = torch.float32,
+          mlp_bias: bool = False,
+          rms_norm_eps: float = 1e-6,
+          bias: bool = False,
+          attention_bias: bool = False,
+        ):
+      self.vocab_size = vocab_size
+      self.max_position_embeddings = context_length
+      self.hidden_size = emb_dim
+      self.num_attention_heads = n_heads
+      self.num_hidden_layers = n_layers
+      self.num_key_value_heads = n_kv_groups
+      self.head_dim = head_dim if head_dim is not None else self.hidden_size // self.num_attention_heads
+      self.dtype = dtype
+      self.intermediate_size = hidden_dim
+      self.mlp_bias = mlp_bias
+      self.rms_norm_eps = rms_norm_eps
+      self.bias = bias
+      self.attention_bias = attention_bias
+
+
+import math
+from typing import Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.backends.cuda.enable_flash_sdp(True)
+torch.backends.cuda.enable_mem_efficient_sdp(True)
+torch.backends.cuda.enable_math_sdp(True)
+
+
+def precompute_freqs_cis(dim:int, seq_len: int, theta: float=10000.0, device: torch.device = torch.device("cpu")):
+  # Computing Theta value for each dim pair which is dim/2
+  freqs = 1.0 / (theta ** (torch.arange(0, dim, 2,device=device)[:(dim//2)].float()/dim))
+
+  # Computing range of positions(m) in the sequence
+  t = torch.arange(seq_len, dtype=torch.float32, device=device)
+
+  # freqs gives all the Theta value range for all the position of tokens in the sequence
+  freqs = torch.outer(t, freqs).to(device)
+
+  # This is the rotation matrix which needs to be converted to Polar form in order to perform rotation to the embedding
+  freqs_cis = torch.polar(torch.ones_like(freqs).to(device), freqs).to(device)
+  return freqs_cis
+
+def reshape_for_broadcast(freqs_cis, x):
+  ndim = x.ndim
+  assert 0<=1<ndim
+  assert freqs_cis.shape == (x.shape[1],x.shape[-1]), "the last two dimension of freqs_cis, x must match"
+  shape = [d if i==1 or i==ndim-1 else 1 for i,d in enumerate(x.shape)]
+  return freqs_cis.view(*shape)
+
+def apply_rotary_emb(xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor, device: torch.device = torch.device("cpu"))->Tuple[torch.Tensor, torch.Tensor]:
+  # Applying rotary positional encoding to both query and key embedding together
+  # First: The last dimension of xq and xk embedding needs to be reshaped to make it a pair. As rotation matrix is applied to each pair of dim.
+  # Next: convert both xq and xk to complex number as the rotation matrix is only applicable to complex number
+  xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2)).to(device)    #xq_:[bsz, seq_len, n_heads, head_dim/2]
+  xk_ = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2)).to(device)    #xk_:[bsz, seq_len, n_heads, head_dim/2]
+
+  # The rotation matrix(freqs_cis) dimensions across seq_len(dim=1) and head_dim(dim=3) should match with the embedding
+  # Also, the shape freqs_cis should be the same with xq and xk, hence change the shape of freqs_cis:[seq_len,head_dim] -> freqs_cis:[1,seq_len,1,head_dim]
+  freqs_cis = reshape_for_broadcast(freqs_cis, xq_)
+
+  #Finally, perform rotation operation by multiplying with freqs_cis.
+  #After the rotation is completed, convert both xq_out and xk_out back to real number and return
+  xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(3).to(device) #xq_out:[bsz, seq_len, n_heads, head_dim]
+  xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3).to(device) #xk_out:[bsz, seq_len, n_heads, head_dim]
+  return xq_out.type_as(xq), xk_out.type_as(xk)
+
+
+def repeat_kv(x:torch.Tensor, n_rep: int)-> torch.Tensor:
+  bsz, seq_len, n_kv_heads, head_dim = x.shape
+  if n_rep == 1:
+    return x
+  return (
+      x[:,:,:,None,:]
+      .expand(bsz,seq_len,n_kv_heads,n_rep, head_dim)
+      .reshape(bsz,seq_len,n_kv_heads * n_rep, head_dim)
+  )
+
+def last_token_pooling(x:torch.Tensor)-> torch.Tensor:
+    return x[:,-1,:]
+
+
+class LlamaRMSNorm(nn.Module):
+    def __init__(self, hidden_size, eps=1e-6):
+        """
+        LlamaRMSNorm is equivalent to T5LayerNorm
+        """
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
+
+    def forward(self, hidden_states):
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return self.weight * hidden_states.to(input_dtype)
+
+
+class LlamaMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = config.intermediate_size
+        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
+        self.act_fn = nn.SiLU() # nn.functional.silu ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return down_proj
+
+
+class LlamaAttention(nn.Module):
+    """Multi-headed attention from 'Attention Is All You Need' paper"""
+    def __init__(self, config: LlamaConfig, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
+        self.scaling = self.head_dim**-0.5
+        self.num_attention_heads = config.num_attention_heads
+        self.num_key_value_heads = config.num_key_value_heads
+
+        self.q_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.k_proj = nn.Linear(
+            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.v_proj = nn.Linear(
+            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.o_proj = nn.Linear(
+            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        )
+
+    def forward(self, hidden_states: torch.Tensor):
+        batch_size, seq_len, _ = hidden_states.shape
+        xq = self.q_proj(hidden_states)
+        xk = self.k_proj(hidden_states)
+        xv = self.v_proj(hidden_states)
+
+        xq = xq.view(batch_size, seq_len, self.num_attention_heads, self.head_dim)
+        xk = xk.view(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
+        xv = xv.view(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
+
+        # Compute rotation matrix and apply RoPE to queries and keys for for training.
+        freqs_cis = precompute_freqs_cis(dim=self.head_dim, seq_len=seq_len, device=hidden_states.device)
+
+        #xq[bsz,seq_len,n_heads, head_dim], xk[bsz,seq_len,n_heads, head_dim]
+        xq, xk = apply_rotary_emb(xq, xk, freqs_cis, device=hidden_states.device)
+
+        # Use repeat_kv function to make Keys,Values shape same as the queries shape
+        #keys[bsz,seq_len,n_heads,head_dim], #values[bsz,seq_len,n_heads,head_dim]
+        keys = repeat_kv(xk, self.num_key_value_groups) #keys[bsz,seq_len,n_heads,head_dim]
+        values = repeat_kv(xv, self.num_key_value_groups)
+
+        # To compute attention, we'll need to perform a transpose operation to reshape all queries, keys and values bring heads at dim 1 and seq at dim 2
+        xq = xq.transpose(1,2).contiguous()                  #xq[bsz,n_heads,seq_len,head_dim]
+        keys = keys.transpose(1,2).contiguous()              #keys[bsz,n_heads,seq_len,head_dim]
+        values = values.transpose(1,2).contiguous()          #values[bsz,n_heads,seq_len,head_dim]
+
+        # Using Scaled Dot Product Attention to compute attention score and attention output
+        attn_out = F.scaled_dot_product_attention(
+            xq, keys, values,
+            attn_mask=None,
+            is_causal=True
+        ) #attn_out[bsz, n_heads, seq_len, head_dim]
+
+        # Merge heads back
+        output = attn_out.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
+
+        # shape: output [bsz,seq_len,dim]
+        return self.o_proj(output)
+
+
+class LlamaDecoderLayer(nn.Module):
+    def __init__(self, config: LlamaConfig, layer_idx: int):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+
+        self.self_attn = LlamaAttention(config=config, layer_idx=layer_idx)
+
+        self.mlp = LlamaMLP(config)
+        self.input_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def forward(self, hidden_states: torch.Tensor):
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.self_attn(hidden_states)
+        hidden_states = hidden_states + residual
+
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = hidden_states + residual
+        return hidden_states
+
+
+class LlamaModel(nn.Module):
+    def __init__(self, config: LlamaConfig, embedding: torch.Tensor = None):
+        super().__init__()
+        # self.padding_idx = config.pad_token_id
+        self.vocab_size = config.vocab_size
+
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=config.dtype)
+        self.layers = nn.ModuleList(
+            [LlamaDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+        )
+        self.norm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # self.rotary_emb = LlamaRotaryEmbedding(config=config)
+
+    def forward(self, input_ids: torch.Tensor):
+        hidden_states = self.embed_tokens(input_ids)
+
+        for layer in self.layers:
+            hidden_states = layer(hidden_states)
+
+        hidden_states = self.norm(hidden_states)
+        return hidden_states
+
+
+class LlamaForCausalLM(nn.Module):
+    def __init__(self, config: LlamaConfig, tokenizer):
+        super().__init__()
+        self.model = LlamaModel(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=config.bias)
+        self.tokenizer = tokenizer
+        self.device = next(self.parameters()).device
+        self.context_len = config.max_position_embeddings
+        self.eos_id = tokenizer.vocab["<eos>"]
+
+    def forward(self, input_ids: torch.Tensor):
+        hidden_states = self.model(input_ids)
+        return self.lm_head(hidden_states)
+
+    def generate(self, input: str, max_new_tokens: int = None):
+        if max_new_tokens is None:
+            max_new_tokens = self.context_len
+
+        tokens = self.tokenizer.encode(input)
+        x = torch.tensor(tokens, dtype=torch.long, device=self.device)
+
+        for _ in range(max_new_tokens):
+            x = x.unsqueeze(0).to(self.device)
+
+            out = self.forward(x)
+            out = out.squeeze(0)
+            probs = torch.softmax(out[-1], dim=-1)
+            _, max_index = torch.max(probs, dim=-1)
+            tokens.append(max_index.item())
+
+            if max_index == self.eos_id or len(tokens) > self.context_len:
+                break
+
+            x = torch.tensor(tokens, dtype=torch.long, device=self.device)
+
+        output = self.tokenizer.decode(tokens)
+        output = output.replace("  ", "~aß∂ƒ").replace(" ", "").replace("~aß∂ƒ", " ")
+        return output
+
+
+class LlamaForSentimentAnalysis(nn.Module):
+    def __init__(self, config: LlamaConfig, tokenizer):
+        super().__init__()
+        self.model = LlamaModel(config)
+        self.poolingFunction = last_token_pooling
+        self.regression_head = nn.Linear(config.hidden_size, 2, bias=config.bias) # [negative, positive]
+        self.tokenizer = tokenizer
+        self.device = next(self.parameters()).device
+        self.context_len = config.max_position_embeddings
+        self.eos_id = tokenizer.vocab["<eos>"]
+
+    def forward(self, input_ids: torch.Tensor):
+        hidden_states = self.model(input_ids)
+        pooled_hidden_state = self.poolingFunction(hidden_states)
+        return self.regression_head(pooled_hidden_state)
+
+
+TWILIO_ACCOUNT_SID="xxxx"
+TWILIO_AUTH_TOKEN="xxxx"
+
+TWILIO_FROM="whatsapp:+14155238886"
+TWILIO_TO="whatsapp:+905513975427"
+
+_tw = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+
+def wa(msg: str):
+    try:
+        _tw.messages.create(
+            body=msg,
+            from_=TWILIO_FROM,
+            to=TWILIO_TO
+        )
+
+    except Exception as e:
+        print(f"[WA FAIL] {e}")
+
+
+tokenizer = AutoTokenizer.from_pretrained("umutertugrul/pretrained-gemma-tokenizer-15gb", use_fast=True)
+
+device="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+context_len=256
+
+model_path = hf_hub_download(repo_id="aliarda/llama-50M-randParams", filename="llama-50M.safetensors", local_dir="/content/")
+state_dict = sftorch.load_file(model_path, device=device)
+
+llama_config = LlamaConfig(
+    vocab_size=32768,
+    emb_dim=256,
+    context_length=context_len,
+    n_heads=128,
+    n_layers=20,
+    n_kv_groups=64,
+    hidden_dim=2048,
+)
+
+llama_model = LlamaForCausalLM(llama_config, tokenizer)
+llama_model = llama_model.to(device)
+llama_model.load_state_dict(state_dict)
+
+ds = load_dataset("umutertugrul/news_books_tokenized_2gb", split="train")
+
+tokens_list = []
+for i in tqdm(range(10000)):
+  tokens_list.append(2)
+  tokens_list.extend(ds[i]["input_ids"])
+  tokens_list.append(1)
+
+pad_id = 0
+eos_id = 1
+
+
+class TextDataset(Dataset):
+    def __init__(self, token_ids: list, context_length: int, stride: int):
+        super().__init__()
+
+        self.inputs = []
+        self.targets = []
+
+        for i in range(0, len(token_ids) - context_length, stride):
+            input_chunk = token_ids[i:i + context_length]
+            target_chunk = token_ids[i + 1:i + context_length + 1]
+
+            # truncate if the chunk is longer than context_length
+            input_chunk = input_chunk[:context_length]
+            target_chunk = target_chunk[:context_length]
+
+            # pad the input and target chunks to context_length
+            input_chunk += [pad_id] * (context_length - len(input_chunk))
+            target_chunk += [pad_id] * (context_length - len(target_chunk))
+
+            # truncate if the chunk is longer than context_length
+            input_chunk = input_chunk[:context_length]
+            target_chunk = target_chunk[:context_length]
+
+            self.inputs.append(torch.tensor(input_chunk, dtype=torch.long))
+            self.targets.append(torch.tensor(target_chunk, dtype=torch.long))
+
+    def __len__(self):
+        return len(self.inputs)
+
+    def __getitem__(self, idx):
+        return self.inputs[idx], self.targets[idx]
+    
+
+def create_dataloader(token_ids: list, context_len: int, stride: int, batch_size: int, shuffle: bool, device: str = "cpu"):
+    dataset = TextDataset(token_ids, context_len, stride)
+    dataloader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        generator=torch.Generator(device=device)
+    )
+    return dataloader
+
+
+token_count4loader = int(len(tokens_list)/10)
+
+
+for i in range(1, 11):
+  chunk = i
+  train_dataloader = create_dataloader(tokens_list[(chunk - 1)*token_count4loader:chunk*token_count4loader], context_len, 256, 64, device)
+
+  wa("training started")
+
+  loss_fn = torch.nn.CrossEntropyLoss()
+  optimizer = AdamW8bit(llama_model.parameters(), lr=1e-3)
+
+  epoch = 2
+
+  for epoch in range(epoch):
+      total_loss = 0
+      last_loss = 0
+      for i, (X, Y) in enumerate(tqdm(train_dataloader)):
+
+          X, Y = X.to(device), Y.to(device)
+
+          pred = llama_model(X)
+          loss = loss_fn(pred.flatten(0, 1), Y.flatten())
+          total_loss += loss.item()
+          last_loss = loss.item()
+
+          loss.backward()
+          optimizer.step()
+          optimizer.zero_grad()
+          del pred, loss, X, Y
+          torch.cuda.empty_cache()
+
+      average_loss = total_loss / len(train_dataloader)
+      print(f"Epoch {epoch + 1} loss: {last_loss} average loss: {average_loss}")
+
+      wa(f"epoch finished: avg_loss={average_loss}")
+
+      sftorch.save_file(llama_model.state_dict(), f"llama_model_{epoch}_{chunk}.safetensors")
+      upload_file(path_or_fileobj=f"llama_model_{epoch}_{chunk}.safetensors", repo_id="umutertugrul/llama-TB-50M-latest", path_in_repo="llama-50M-latest.safetensors", commit_message=f"upload llama_model chunk: {chunk}, epoch: {epoch}")
+
+wa("upload done")
